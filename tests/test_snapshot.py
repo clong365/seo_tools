@@ -348,15 +348,16 @@ class TestDeepSeek(unittest.TestCase):
             return {"results": [], "billable": False}  # 空结果免费
 
         stats = snapshot.run_ds_panel(self.conn, "2026-10-19", ["命中词", "未命中词"],
-                                      "bare", "example.com", search_fn=fake_search)
+                                      "bare", "example.com", search_fn=fake_search,
+                                      tier_map={"命中词": "G", "未命中词": "B"})
         row = self.conn.execute(
-            "SELECT hit, position, rerank_score, authority, url, results_total"
+            "SELECT hit, position, rerank_score, authority, url, results_total, tier"
             " FROM ds_visibility WHERE keyword='命中词'").fetchone()
-        self.assertEqual(row, (1, 1, 1.8, 3, "https://example.com/a/", 1))
+        self.assertEqual(row, (1, 1, 1.8, 3, "https://example.com/a/", 1, "G"))
         miss = self.conn.execute(
-            "SELECT hit, position, results_total FROM ds_visibility WHERE keyword='未命中词'"
+            "SELECT hit, position, results_total, tier FROM ds_visibility WHERE keyword='未命中词'"
         ).fetchone()
-        self.assertEqual(miss, (0, None, 0))
+        self.assertEqual(miss, (0, None, 0, "B"))
         log = self.conn.execute(
             "SELECT requested, billable, failed FROM ds_run_log"
             " WHERE run_date='2026-10-19' AND variant='bare'").fetchone()
@@ -389,9 +390,104 @@ class TestDeepSeek(unittest.TestCase):
         self.assertTrue(snapshot.ds_due("2026-10-19", "bare"))   # 周一
         self.assertFalse(snapshot.ds_due("2026-10-20", "bare"))  # 周二
 
-    def test_due_site_on_month_start(self):
-        self.assertTrue(snapshot.ds_due("2026-11-01", "site"))
-        self.assertFalse(snapshot.ds_due("2026-11-02", "site"))
+    def test_due_site_on_baseline_aligned_monday(self):
+        # 与首发基线（10-18）对齐：每月 18 号起最近的周一
+        self.assertTrue(snapshot.ds_due("2026-10-19", "site"))   # 周一，day=19 ∈ 18..24
+        self.assertFalse(snapshot.ds_due("2026-10-12", "site"))  # 周一但 day=12
+        self.assertFalse(snapshot.ds_due("2026-10-26", "site"))  # 周一但 day=26
+        self.assertFalse(snapshot.ds_due("2026-10-21", "site"))  # day=21 但周三
+
+    # --- Tier G 清单与轮换 ---
+
+    def _tier_g_file(self, n=60):
+        import json
+        p = os.path.join(self.tmp.name, "bare_ext.json")
+        with open(p, "w") as f:
+            json.dump([{"keyword": f"G{i}"} for i in range(n)], f)
+        return p
+
+    def test_tier_g_loads_baseline_order(self):
+        words = snapshot.load_tier_g(self._tier_g_file())
+        self.assertEqual(len(words), 60)
+        self.assertEqual(words[:3], ["G0", "G1", "G2"])
+
+    def test_tier_g_missing_file_fails_loudly(self):
+        with self.assertRaises(RuntimeError):
+            snapshot.load_tier_g(os.path.join(self.tmp.name, "nope.json"))
+
+    def test_weekly_set_rotates_tier_g_batches(self):
+        words = [f"G{i}" for i in range(60)]
+        w1 = snapshot.ds_weekly_set("2026-10-19", words)  # 首个周一=批 0
+        w2 = snapshot.ds_weekly_set("2026-10-26", words)
+        w3 = snapshot.ds_weekly_set("2026-11-02", words)
+        w4 = snapshot.ds_weekly_set("2026-11-09", words)  # 回到批 0
+        self.assertEqual(len(w1), 46)  # 20 G + 15 B + 10 Q + 1 品牌
+        g = lambda s: [kw for kw, t in s if t == "G"]
+        self.assertEqual(g(w1), words[0:20])
+        self.assertEqual(g(w2), words[20:40])
+        self.assertEqual(g(w3), words[40:60])
+        self.assertEqual(g(w4), words[0:20])
+        self.assertIn((snapshot.DS_BRAND_KEYWORD, "brand"), w1)
+
+    # --- 聚合与告警（分层口径） ---
+
+    def _insert(self, rows):
+        self.conn.executemany(
+            "INSERT INTO ds_visibility (run_date, keyword, variant, hit, position,"
+            " rerank_score, authority, url, title, pub_date, results_total, tier)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+    def test_tier_g_drop_from_top1_is_fail_alert(self):
+        self._insert([
+            ("2026-10-19", "G1", "bare", 1, 1, 1.6, 3, "u", "t", None, 50, "G"),
+            ("2026-10-19", "G2", "bare", 0, None, None, None, None, None, None, 50, "G"),
+            ("2026-10-19", "显密文库", "bare", 1, 3, 1.6, 1, "u", "t", None, 50, "brand"),
+            ("2026-10-19", "B1", "bare", 1, 7, 0.9, 0, "u", "t", None, 50, "B"),
+        ])
+        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        self.assertEqual(rep["tier_g"]["guarded"], 1)
+        self.assertEqual(rep["tier_g"]["total"], 2)
+        self.assertEqual([kw for kw, _ in rep["tier_g"]["dropped"]], ["G2"])
+        self.assertTrue(any("G2" in a for a in rep["fail_alerts"]))
+        self.assertEqual(rep["bq"]["hits"], 1)
+
+    def test_brand_out_of_top50_alerts_and_improvement_only_notes(self):
+        self._insert([
+            ("2026-10-12", "显密文库", "bare", 1, 5, 1.6, 1, "u", "t", None, 50, "brand"),
+            ("2026-10-19", "显密文库", "bare", 0, None, None, None, None, None, None, 50,
+             "brand"),
+        ])
+        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        self.assertTrue(any("品牌词" in a for a in rep["fail_alerts"]))
+
+    def test_brand_position_up_is_note_not_alert(self):
+        self._insert([
+            ("2026-10-12", "显密文库", "bare", 1, 5, 1.6, 1, "u", "t", None, 50, "brand"),
+            ("2026-10-19", "显密文库", "bare", 1, 3, 1.6, 1, "u", "t", None, 50, "brand"),
+        ])
+        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        self.assertEqual(rep["fail_alerts"], [])
+        self.assertTrue(any("品牌词" in n for n in rep["notes"]))
+
+    # --- schema 迁移 ---
+
+    def test_open_db_migrates_old_ds_visibility_without_tier(self):
+        old_db = os.path.join(self.tmp.name, "old.db")
+        c = sqlite3.connect(old_db)
+        c.execute("CREATE TABLE ds_visibility (run_date TEXT, keyword TEXT, variant TEXT,"
+                  " hit INTEGER, position INTEGER, rerank_score REAL, authority INTEGER,"
+                  " url TEXT, title TEXT, pub_date TEXT, results_total INTEGER,"
+                  " PRIMARY KEY (run_date, keyword, variant))")
+        c.execute("INSERT INTO ds_visibility VALUES ('2026-10-18','显密文库','bare',1,3,"
+                  "1.67,1,'u','t',NULL,50)")
+        c.commit()
+        c.close()
+        conn = snapshot.open_db(old_db)  # 重开应补 tier 列且不丢旧行
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(ds_visibility)")]
+        self.assertIn("tier", cols)
+        row = conn.execute("SELECT keyword, tier FROM ds_visibility").fetchone()
+        self.assertEqual(row, ("显密文库", ""))
+        conn.close()
 
     def test_baseline_extra_keywords_use_separate_variant(self):
         """首发基线的 GSC top60 补跑必须用独立 variant（bare_ext）：
@@ -409,32 +505,14 @@ class TestDeepSeek(unittest.TestCase):
         fetchers = snapshot.build_fetchers(args)
         calls = []
         with mock.patch.object(snapshot, "run_ds_panel",
-                               side_effect=lambda c, d, kws, v, dom, raw_dir=None:
-                               calls.append((v, list(kws)))):
+                               side_effect=lambda c, d, kws, v, dom, raw_dir=None,
+                               tier_map=None: calls.append((v, list(kws)))):
             fetchers["ds_visibility"](self.conn, "2026-10-18")
         variants = [c[0] for c in calls]
         self.assertEqual(variants, ["bare", "site", "bare_ext"])
         self.assertEqual(calls[2][1], ["新词甲", "新词乙"])
 
-    # --- 聚合与告警 ---
-
-    def test_panel_report_alerts_brand_drop_and_hitrate_crash(self):
-        # 上一轮：46 词全命中（含品牌词）；本轮：命中率暴跌 + 品牌词掉出
-        rows_prev = [("2026-10-12", f"k{i}", "bare", 1, 3, 1.6, 3, "u", "t", None, 50)
-                     for i in range(46)]
-        rows_cur = [("2026-10-19", snapshot.DS_BRAND_KEYWORD, "bare", 0, None, None, None,
-                     None, None, None, 50)]
-        rows_cur += [("2026-10-19", f"k{i}", "bare", 1 if i < 30 else 0,
-                      3 if i < 30 else None, None, None, None, None, None, 50)
-                     for i in range(45)]
-        self.conn.executemany(
-            "INSERT INTO ds_visibility (run_date, keyword, variant, hit, position,"
-            " rerank_score, authority, url, title, pub_date, results_total)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows_prev + rows_cur)
-        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
-        alerts = " ".join(rep["alerts"])
-        self.assertIn("品牌词", alerts)
-        self.assertIn("命中率", alerts)  # 30/45 vs 46/46 跌幅 >15pp
+    # --- 聚合与告警（分层口径） ---
 
 
 if __name__ == "__main__":

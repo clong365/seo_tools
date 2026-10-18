@@ -27,12 +27,16 @@ GSC + Bing + GA4 + CF Web Analytics + CrUX + PSI 收录/表现/流量/性能复�
   **DeepSeek 可见性面板按档**（表 `ds_visibility` + `ds_run_log`：spec=仓外文档
   （2026-10-18 定稿）。POST api.deepseek.com/v1/tools/search，key 读
   `~/.config/seo-tools/deepseek.env` 的 `DEEPSEEK_API_KEY`，**不落日志不落仓**；
-  **直连实测通**（trust_env=False 同 CF 口径）。门控：`bare` 裸查询 46 词=每周一，
-  `site:` 变体=每月 1 号；`--ds off|bare|site|all` 强制/关闭，`--ds-extra-csv` 首发基线
-  补跑 GSC top60。计费纪律：count=50 拉满不加价；**空结果/失败免费**，billable=200 且
+  **直连实测通**（trust_env=False 同 CF 口径）。门控：`bare` 周检=每周一（**三层 46 词**：
+  Tier G 守卫盘 20——60 词锁死清单在 `~/projects/seo/data/ds-visibility/2026-10-18-bare_ext.json`
+  **不入仓**，周次 mod 3 三批轮换，预期 position 1；Tier B 增长探测 15 + Tier Q 问句 10 +
+  品牌词 1，B/Q/品牌清单在 `DS_TIER_B`/`DS_TIER_Q` 常量）；`site:` 月诊=**每月 18 号起最近的
+  周一**，用原 46 词集（`DS_KEYWORDS`，与基线 100% 命中率可比）。`--ds off|bare|site|all`
+  强制/关闭，`--ds-extra-csv` 首发基线补跑 GSC top60（独立 variant=`bare_ext`，避免覆盖
+  对账行与污染聚合）。计费纪律：count=50 拉满不加价；**空结果/失败免费**，billable=200 且
   非空，每轮落 `ds_run_log` 对账；429/408/5xx 指数退避，**402 余额不足停跑**（FAIL 退出码 1
-  走 cron 告警）；原始 JSON 存 `~/projects/seo/data/ds-visibility/`。告警：品牌词掉出
-  或命中率环比跌>15pp → stderr 打 `ALERT ds_visibility`）、
+  走 cron 告警）；原始 JSON 存 `~/projects/seo/data/ds-visibility/`。告警（数据落库后
+  raise 走 FAIL 链路）：**Tier G 任一词掉出 top1**、品牌词掉出前 50；品牌词升位只记档）、
   **/md/ 路径 429 按日×host**（表 `cf_md429_daily`，eyeball-only；判读口径属部署细节，见仓外内部文档）。
   **cron 环境代理（2026-10-17 断档修复）**：cron 无交互 shell 的代理变量，Google 源
   会卡在 oauth2 连接超时——启动时读 `~/.config/seo-tools/proxy.env`（KEY=VALUE，

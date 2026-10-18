@@ -21,7 +21,6 @@ import datetime as dt
 import json
 import os
 import sqlite3
-import statistics
 import sys
 import time
 from urllib.parse import urlsplit
@@ -117,7 +116,7 @@ CREATE TABLE IF NOT EXISTS sitemap_daily (
 CREATE TABLE IF NOT EXISTS ds_visibility (
   run_date TEXT NOT NULL,
   keyword TEXT NOT NULL,
-  variant TEXT NOT NULL,          -- bare=裸查询 | site=site: 索引召回诊断
+  variant TEXT NOT NULL,          -- bare=周检三层 | site=月度索引召回诊断 | bare_ext=基线长尾全量
   hit INTEGER NOT NULL,           -- 目标域是否出现在结果里 0/1
   position INTEGER,               -- 最佳命中排位（1 起；未命中 NULL）
   rerank_score REAL,
@@ -126,6 +125,7 @@ CREATE TABLE IF NOT EXISTS ds_visibility (
   title TEXT,
   pub_date TEXT,
   results_total INTEGER NOT NULL,
+  tier TEXT NOT NULL DEFAULT '',  -- G=守卫盘 | B=增长探测 | Q=问句 | brand=品牌词；''=非周检行
   PRIMARY KEY (run_date, keyword, variant)
 );
 CREATE TABLE IF NOT EXISTS ds_run_log (
@@ -161,6 +161,11 @@ def open_db(path=DEFAULT_DB):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
+    # 迁移：2026-10-18 前建的 ds_visibility 没有 tier 列（三层跟踪集重构时加）
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(ds_visibility)")]
+    if "tier" not in cols:
+        conn.execute("ALTER TABLE ds_visibility ADD COLUMN tier TEXT NOT NULL DEFAULT ''")
+        conn.commit()
     return conn
 
 
@@ -350,6 +355,52 @@ DS_KEYWORDS = [
 ]
 
 
+# Tier G 60 词清单锁死在基线原始 JSON（不入仓——变了就没法比），按基线清单顺序三批轮换
+DS_TIER_G_FILE = "~/projects/seo/data/ds-visibility/2026-10-18-bare_ext.json"
+DS_TIER_G_EPOCH_MONDAY = dt.date(2026, 10, 19)  # 基线后首个周一=批 0
+DS_TIER_B = [
+    # 经名 6 + 概念 4 + 人物 3 + 站点定位 2（当前命中≈0，任何新命中都是增长信号）
+    "金刚经", "心经", "楞严经", "法华经", "华严经", "药师经",
+    "空性", "菩提心", "净土", "因果",
+    "印光法师", "多识仁波切", "谈锡永",
+    "佛经白话文", "佛经在线阅读",
+]
+DS_TIER_Q = [
+    # 问句形态（实验槽位，每季度可换词，换词记录进仓外 spec）
+    "金刚经白话文在线阅读", "心经白话解释", "什么是空性", "学佛入门推荐", "楞严经白话",
+    "佛经全文免费阅读", "佛教网站推荐", "四圣谛是什么意思", "轮回是真的吗",
+    "禅宗和净土宗的区别",
+]
+
+
+def load_tier_g(path=DS_TIER_G_FILE):
+    """读 Tier G 60 词（基线 bare_ext 原始 JSON，按清单顺序）。缺文件必须吵——
+    守卫盘清单是锁死的比对基准，静默降级等于守卫失灵。"""
+    p = os.path.expanduser(path)
+    try:
+        with open(p) as f:
+            raw = json.load(f)
+    except OSError as ex:
+        raise RuntimeError(f"Tier G 清单读不了: {p}: {ex}")
+    return [e["keyword"] for e in raw]
+
+
+def ds_weekly_set(date, tier_g_words):
+    """周检 46 词 = Tier G 当周批 20（周次 mod 3 轮换）+ B 15 + Q 10 + 品牌 1。
+
+    返回 [(keyword, tier)]。周次以基线后首个周一为 epoch，跨年连续。
+    """
+    d = dt.date.fromisoformat(date)
+    monday = d - dt.timedelta(days=d.weekday())
+    weeks = (monday - DS_TIER_G_EPOCH_MONDAY).days // 7
+    batch = weeks % 3
+    g = tier_g_words[batch * 20:(batch + 1) * 20]
+    return ([(kw, "G") for kw in g]
+            + [(kw, "B") for kw in DS_TIER_B]
+            + [(kw, "Q") for kw in DS_TIER_Q]
+            + [(DS_BRAND_KEYWORD, "brand")])
+
+
 class DsBillingStop(RuntimeError):
     """402 余额耗尽：整轮停跑（逐词继续只是白烧重试），走 cron 告警链路上报。"""
 
@@ -360,12 +411,12 @@ def ds_api_key(path=DS_ENV_FILE):
 
 
 def ds_due(date, variant):
-    """例行门控：bare=每周一；site=每月 1 号。"""
+    """例行门控：bare=每周一；site=每月 18 号起最近的周一（与首发基线 10-18 对齐）。"""
     d = dt.date.fromisoformat(date)
     if variant == "bare":
         return d.weekday() == 0
     if variant == "site":
-        return d.day == 1
+        return d.weekday() == 0 and 18 <= d.day <= 24
     raise ValueError(f"未知 variant: {variant!r}")
 
 
@@ -405,11 +456,13 @@ def ds_search(session, key, query, sleep=time.sleep, max_attempts=4):
 
 
 def run_ds_panel(conn, run_date, keywords, variant, domain,
-                 search_fn=None, raw_dir=None):
+                 search_fn=None, raw_dir=None, tier_map=None):
     """跑一批关键词并入库。返回 {requested, billable, failed, hits}。
 
-    单词失败记数继续跑；DsBillingStop 先落 run_log 再抛出（停跑但账要留）。
+    tier_map: {keyword: tier}（G/B/Q/brand），缺省 ''。单词失败记数继续跑；
+    DsBillingStop 先落 run_log 再抛出（停跑但账要留）。
     """
+    tier_map = tier_map or {}
     if search_fn is None:
         key = ds_api_key()
         if not key:
@@ -437,15 +490,15 @@ def run_ds_panel(conn, run_date, keywords, variant, domain,
             stats["hits"] += hit
             conn.execute(
                 "INSERT OR REPLACE INTO ds_visibility (run_date, keyword, variant, hit,"
-                " position, rerank_score, authority, url, title, pub_date, results_total)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " position, rerank_score, authority, url, title, pub_date, results_total,"
+                " tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (run_date, kw, variant, hit, pos,
                  best.get("rerank_score") if best else None,
                  best.get("authority") if best else None,
                  best.get("url") if best else None,
                  best.get("title") if best else None,
                  best.get("date") if best else None,
-                 len(results)))
+                 len(results), tier_map.get(kw, "")))
             raw.append({"keyword": kw, "query": query, "hit": hit, "position": pos,
                         "billable": out["billable"], "results": results})
     finally:
@@ -463,10 +516,11 @@ def run_ds_panel(conn, run_date, keywords, variant, domain,
 
 
 def panel_report(conn, run_date, variant):
-    """一轮的聚合（周报口径）：命中率 / 命中词 median position / 高权威数 / 高 rerank 数 /
-    环比 movers（新命中/掉出/排位变动≥5）/ 告警（品牌词掉出、命中率跌>15pp）。"""
+    """一轮的聚合（分层口径）：Tier G 守卫数（position=1 才算守住）/ 品牌词排位 /
+    Tier B+Q 命中数与明细。fail_alerts=须走 cron FAIL 链路上报的（守卫词掉 top1、
+    品牌词掉出前 50）；notes=只记档（品牌词升位等）。"""
     cur = {r[0]: r for r in conn.execute(
-        "SELECT keyword, hit, position, rerank_score, authority FROM ds_visibility"
+        "SELECT keyword, hit, position, rerank_score, authority, tier FROM ds_visibility"
         " WHERE run_date=? AND variant=?", (run_date, variant))}
     prev_date = conn.execute(
         "SELECT MAX(run_date) FROM ds_visibility WHERE run_date<? AND variant=?",
@@ -474,58 +528,64 @@ def panel_report(conn, run_date, variant):
     prev = {}
     if prev_date:
         prev = {r[0]: r for r in conn.execute(
-            "SELECT keyword, hit, position, rerank_score, authority FROM ds_visibility"
+            "SELECT keyword, hit, position, rerank_score, authority, tier FROM ds_visibility"
             " WHERE run_date=? AND variant=?", (prev_date, variant))}
 
-    hits = [r for r in cur.values() if r[1]]
-    positions = sorted(r[2] for r in hits)
-    rep = {
-        "date": run_date, "variant": variant, "total": len(cur), "hits": len(hits),
-        "hit_rate": len(hits) / len(cur) if cur else 0.0,
-        "median_position": statistics.median(positions) if positions else None,
-        "high_authority": sum(1 for r in hits if (r[4] or 0) >= 3),
-        "high_rerank": sum(1 for r in hits if (r[3] or 0) >= 1.5),
-        "prev_date": prev_date, "movers": {"new": [], "dropped": [], "changed": []},
-        "alerts": [],
-    }
-    for kw, c in cur.items():
-        p = prev.get(kw)
-        if not p:
-            continue
-        if not p[1] and c[1]:
-            rep["movers"]["new"].append(kw)
-        elif p[1] and not c[1]:
-            rep["movers"]["dropped"].append(kw)
-        elif p[1] and c[1] and abs((c[2] or 0) - (p[2] or 0)) >= 5:
-            rep["movers"]["changed"].append((kw, p[2], c[2]))
+    rep = {"date": run_date, "variant": variant, "prev_date": prev_date,
+           "fail_alerts": [], "notes": []}
+
+    g_rows = {kw: r for kw, r in cur.items() if r[5] == "G"}
+    if g_rows:
+        guarded = {kw: r for kw, r in g_rows.items() if r[1] and r[2] == 1}
+        dropped = sorted((kw, r[2]) for kw, r in g_rows.items() if kw not in guarded)
+        rep["tier_g"] = {"total": len(g_rows), "guarded": len(guarded),
+                         "dropped": dropped}
+        for kw, pos in dropped:
+            rep["fail_alerts"].append(
+                f"守卫词「{kw}」掉出 top1（现 {'未命中' if pos is None else f'position {pos}'}）")
+
     brand = cur.get(DS_BRAND_KEYWORD)
-    if brand and not brand[1]:
-        rep["alerts"].append(f"品牌词「{DS_BRAND_KEYWORD}」掉出 DeepSeek 结果")
-    if prev:
-        prev_rate = sum(1 for r in prev.values() if r[1]) / len(prev)
-        drop = prev_rate - rep["hit_rate"]
-        if drop > 0.15:
-            rep["alerts"].append(
-                f"命中率环比暴跌 {prev_rate:.0%}→{rep['hit_rate']:.0%}（>{15}pp）")
+    if brand:
+        prev_brand = prev.get(DS_BRAND_KEYWORD)
+        rep["brand"] = {"position": brand[2],
+                        "prev_position": prev_brand[2] if prev_brand else None}
+        if not brand[1]:
+            rep["fail_alerts"].append(f"品牌词「{DS_BRAND_KEYWORD}」掉出 DeepSeek 前 50")
+        elif prev_brand and prev_brand[1] and brand[2] < prev_brand[2]:
+            rep["notes"].append(
+                f"品牌词升位 {prev_brand[2]} → {brand[2]}")
+
+    bq = {kw: r for kw, r in cur.items() if r[5] in ("B", "Q")}
+    rep["bq"] = {"hits": sum(1 for r in bq.values() if r[1]),
+                 "detail": sorted((kw, r[5], r[2]) for kw, r in bq.items() if r[1])}
+    prev_bq_hits = sum(1 for r in prev.values() if r[5] in ("B", "Q") and r[1]) if prev else None
+    rep["prev_bq_hits"] = prev_bq_hits
     return rep
 
 
 def print_panel_report(rep):
-    print(f"\n  DeepSeek 可见性（{rep['date']} {rep['variant']}）："
-          f"命中率 {rep['hits']}/{rep['total']}"
-          + (f"，median position {rep['median_position']}" if rep["median_position"] else "")
-          + f"，高权威命中 {rep['high_authority']}，rerank≥1.5 命中 {rep['high_rerank']}")
-    if rep["prev_date"]:
-        m = rep["movers"]
-        print(f"    环比 {rep['prev_date']}：新命中 {len(m['new'])}，"
-              f"掉出 {len(m['dropped'])}，排位变动≥5 {len(m['changed'])}")
-        for kw in m["new"][:10]:
-            print(f"      + {kw}")
-        for kw in m["dropped"][:10]:
-            print(f"      - {kw}")
-        for kw, old, new in m["changed"][:10]:
-            print(f"      ~ {kw}: {old} → {new}")
-    for a in rep["alerts"]:
+    print(f"\n  DeepSeek 可见性（{rep['date']} {rep['variant']}）：")
+    if "tier_g" in rep:
+        g = rep["tier_g"]
+        print(f"    Tier G 守卫 {g['guarded']}/{g['total']}"
+              + (f"，掉出 top1: {', '.join(kw for kw, _ in g['dropped'])}" if g["dropped"]
+                 else "，全守住"))
+    if "brand" in rep:
+        b = rep["brand"]
+        pos = b["position"] if b["position"] else "未命中"
+        print(f"    品牌词 position {pos}"
+              + (f"（上轮 {b['prev_position']}）" if b["prev_position"] else ""))
+    if "bq" in rep:
+        q = rep["bq"]
+        line = f"    Tier B/Q 命中 {q['hits']}"
+        if rep.get("prev_bq_hits") is not None:
+            line += f"（上轮 {rep['prev_bq_hits']}）"
+        print(line)
+        for kw, tier, pos in q["detail"][:15]:
+            print(f"      + [{tier}] {kw} position {pos}")
+    for n in rep["notes"]:
+        print(f"    记档: {n}")
+    for a in rep["fail_alerts"]:
         print(f"  ALERT ds_visibility: {a}", file=sys.stderr)
 
 
@@ -599,15 +659,27 @@ def build_fetchers(args):
                     if mode in ("all", v) or (mode == "auto" and ds_due(date, v))]
         extra = _ds_extra_keywords(args.ds_extra_csv) if args.ds_extra_csv else []
         if not variants and not extra:
-            print("  (ds_visibility: 今日无例行档，跳过——bare=每周一，site=每月1号)")
+            print("  (ds_visibility: 今日无例行档，跳过——bare=每周一，site=每月18号起最近周一)")
             return
+        alerts = []
         for v in variants:
-            run_ds_panel(conn, date, DS_KEYWORDS, v, domain, raw_dir=DS_RAW_DIR)
-            print_panel_report(panel_report(conn, date, v))
+            if v == "bare":
+                kw_tiers = ds_weekly_set(date, load_tier_g())
+                kws = [kw for kw, _ in kw_tiers]
+                run_ds_panel(conn, date, kws, v, domain, raw_dir=DS_RAW_DIR,
+                             tier_map=dict(kw_tiers))
+            else:  # site: 月度诊断用原 46 词集（与首发基线 100% 命中率可比）
+                run_ds_panel(conn, date, DS_KEYWORDS, v, domain, raw_dir=DS_RAW_DIR)
+            rep = panel_report(conn, date, v)
+            print_panel_report(rep)
+            alerts.extend(rep["fail_alerts"])
         if extra:  # 首发基线用：GSC top60 实证查询词（去重后）按裸查询补跑。
             # 用独立 variant=bare_ext：同 run_date 同 variant 会互相覆盖 ds_run_log
             # 对账行，且把补跑词混进 46 词跟踪集的命中率聚合与环比 movers。
             run_ds_panel(conn, date, extra, "bare_ext", domain, raw_dir=DS_RAW_DIR)
+        if alerts:
+            # 数据已落库（run_ds_panel 内部 commit）；raise 走 FAIL 链路上报
+            raise RuntimeError("守卫告警: " + "；".join(alerts))
 
     return {"gsc": do_gsc, "gsc_sitemaps": do_gsc_sitemaps,
             "ga4": do_ga4, "cf": do_cf, "cf_md429": do_cf_md429,
