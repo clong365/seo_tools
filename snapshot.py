@@ -323,7 +323,7 @@ def fetch_cf_md429(conn, date, token, zone):
 
 
 # ---------- DeepSeek 可见性面板 ----------
-# spec：growth/deepseek-visibility-panel.md（2026-10-18 定稿）。计费=$0.75/1000 次成功请求
+# spec 见仓外文档（2026-10-18 定稿）。计费=$0.75/1000 次成功请求
 # （HTTP 200 且 results 非空才算钱，空结果/失败免费），count=50 拉满不加价。
 
 DS_SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
@@ -351,7 +351,7 @@ DS_KEYWORDS = [
 
 
 class DsBillingStop(RuntimeError):
-    """402 余额耗尽：整轮停跑（逐词继续只是白烧重试），由 cron 告警链路报 main。"""
+    """402 余额耗尽：整轮停跑（逐词继续只是白烧重试），走 cron 告警链路上报。"""
 
 
 def ds_api_key(path=DS_ENV_FILE):

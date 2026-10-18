@@ -24,8 +24,8 @@ GSC + Bing + GA4 + CF Web Analytics + CrUX + PSI 收录/表现/流量/性能复�
   sitemaps.list 的 submitted——⚠️ `indexed` 字段已被 Google 废弃恒为 0（2026-10-17 实测），
   列保留但无信号；sitemap 索引文件本身无 contents，计数在各子 sitemap 上）、
   CF 边缘按日×状态码（eyeball-only，同 `cf.py --edge` 口径）、
-  **DeepSeek 可见性面板按档**（表 `ds_visibility` + `ds_run_log`：spec=仓外 growth 域
-  deepseek-visibility-panel.md。POST api.deepseek.com/v1/tools/search，key 读
+  **DeepSeek 可见性面板按档**（表 `ds_visibility` + `ds_run_log`：spec=仓外文档
+  （2026-10-18 定稿）。POST api.deepseek.com/v1/tools/search，key 读
   `~/.config/seo-tools/deepseek.env` 的 `DEEPSEEK_API_KEY`，**不落日志不落仓**；
   **直连实测通**（trust_env=False 同 CF 口径）。门控：`bare` 裸查询 46 词=每周一，
   `site:` 变体=每月 1 号；`--ds off|bare|site|all` 强制/关闭，`--ds-extra-csv` 首发基线

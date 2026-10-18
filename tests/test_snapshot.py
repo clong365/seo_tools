@@ -261,7 +261,7 @@ class TestSitemapsSource(unittest.TestCase):
 
 
 class TestDeepSeek(unittest.TestCase):
-    """第六源 ds_visibility：DeepSeek Search API 可见性面板（spec=growth/deepseek-visibility-panel.md）。"""
+    """第六源 ds_visibility：DeepSeek Search API 可见性面板（spec 见仓外文档）。"""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
