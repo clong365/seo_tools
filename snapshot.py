@@ -604,8 +604,10 @@ def build_fetchers(args):
         for v in variants:
             run_ds_panel(conn, date, DS_KEYWORDS, v, domain, raw_dir=DS_RAW_DIR)
             print_panel_report(panel_report(conn, date, v))
-        if extra:  # 首发基线用：GSC top60 实证查询词（去重后）按裸查询补跑
-            run_ds_panel(conn, date, extra, "bare", domain, raw_dir=DS_RAW_DIR)
+        if extra:  # 首发基线用：GSC top60 实证查询词（去重后）按裸查询补跑。
+            # 用独立 variant=bare_ext：同 run_date 同 variant 会互相覆盖 ds_run_log
+            # 对账行，且把补跑词混进 46 词跟踪集的命中率聚合与环比 movers。
+            run_ds_panel(conn, date, extra, "bare_ext", domain, raw_dir=DS_RAW_DIR)
 
     return {"gsc": do_gsc, "gsc_sitemaps": do_gsc_sitemaps,
             "ga4": do_ga4, "cf": do_cf, "cf_md429": do_cf_md429,

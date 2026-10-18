@@ -393,6 +393,29 @@ class TestDeepSeek(unittest.TestCase):
         self.assertTrue(snapshot.ds_due("2026-11-01", "site"))
         self.assertFalse(snapshot.ds_due("2026-11-02", "site"))
 
+    def test_baseline_extra_keywords_use_separate_variant(self):
+        """首发基线的 GSC top60 补跑必须用独立 variant（bare_ext）：
+
+        同 variant=bare 同 run_date 会把 ds_run_log 对账行 INSERT OR REPLACE 互相覆盖，
+        且把 106 词混进「命中率 x/46」聚合与下周环比 movers。
+        """
+        import argparse
+        from unittest import mock
+        csv_path = os.path.join(self.tmp.name, "q.csv")
+        with open(csv_path, "w") as f:
+            f.write("Top queries,Clicks\n金刚经,9\n新词甲,5\n新词乙,3\n")  # 金刚经在跟踪集，应去重
+        args = argparse.Namespace(key="k", cf_key="c", site="example.com", property=None,
+                                  zone=None, ds="all", ds_extra_csv=csv_path)
+        fetchers = snapshot.build_fetchers(args)
+        calls = []
+        with mock.patch.object(snapshot, "run_ds_panel",
+                               side_effect=lambda c, d, kws, v, dom, raw_dir=None:
+                               calls.append((v, list(kws)))):
+            fetchers["ds_visibility"](self.conn, "2026-10-18")
+        variants = [c[0] for c in calls]
+        self.assertEqual(variants, ["bare", "site", "bare_ext"])
+        self.assertEqual(calls[2][1], ["新词甲", "新词乙"])
+
     # --- 聚合与告警 ---
 
     def test_panel_report_alerts_brand_drop_and_hitrate_crash(self):
