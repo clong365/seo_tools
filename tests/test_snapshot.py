@@ -260,5 +260,159 @@ class TestSitemapsSource(unittest.TestCase):
         self.assertEqual(n, 2)
 
 
+class TestDeepSeek(unittest.TestCase):
+    """第六源 ds_visibility：DeepSeek Search API 可见性面板（spec=growth/deepseek-visibility-panel.md）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = snapshot.open_db(os.path.join(self.tmp.name, "s.db"))
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    # --- 命中解析 ---
+
+    def test_parse_hit_finds_first_matching_position(self):
+        results = [
+            {"url": "https://other.com/x", "rerank_score": 2.0, "authority": 3},
+            {"url": "https://example.com/a/", "rerank_score": 1.2, "authority": 2,
+             "title": "t", "date": "2026-01-01"},
+        ]
+        hit, pos, best = snapshot.ds_parse_hit(results, "example.com")
+        self.assertEqual((hit, pos), (1, 2))
+        self.assertEqual(best["url"], "https://example.com/a/")
+
+    def test_parse_hit_matches_www_and_subpath(self):
+        results = [{"url": "https://www.example.com/zh-tw/p01/", "rerank_score": 0.5,
+                    "authority": 1}]
+        hit, pos, _ = snapshot.ds_parse_hit(results, "example.com")
+        self.assertEqual((hit, pos), (1, 1))
+
+    def test_parse_hit_miss(self):
+        hit, pos, best = snapshot.ds_parse_hit(
+            [{"url": "https://other.com/x"}], "example.com")
+        self.assertEqual((hit, pos, best), (0, None, None))
+
+    # --- 请求层：计费/重试/停跑 ---
+
+    def _resp(self, status, results=None):
+        from unittest import mock
+        r = mock.Mock()
+        r.status_code = status
+        r.json.return_value = {"results": results or []}
+        r.text = ""
+        return r
+
+    def test_search_429_retries_with_backoff_then_succeeds(self):
+        from unittest import mock
+        sess = mock.Mock()
+        sess.post.side_effect = [self._resp(429), self._resp(200, [{"url": "u"}])]
+        sleeps = []
+        out = snapshot.ds_search(sess, "KEY", "金刚经", sleep=sleeps.append)
+        self.assertEqual(out["billable"], True)  # 200 且非空才算钱
+        self.assertEqual(len(out["results"]), 1)
+        self.assertTrue(sleeps)  # 确实退避了
+
+    def test_search_empty_results_not_billable(self):
+        from unittest import mock
+        sess = mock.Mock()
+        sess.post.return_value = self._resp(200, [])
+        out = snapshot.ds_search(sess, "KEY", "冷门词")
+        self.assertEqual(out["billable"], False)  # 空结果免费
+        self.assertEqual(out["results"], [])
+
+    def test_search_402_stops_run(self):
+        from unittest import mock
+        sess = mock.Mock()
+        sess.post.return_value = self._resp(402)
+        with self.assertRaises(snapshot.DsBillingStop):
+            snapshot.ds_search(sess, "KEY", "金刚经", sleep=lambda s: None)
+
+    def test_search_other_4xx_no_retry(self):
+        from unittest import mock
+        sess = mock.Mock()
+        sess.post.return_value = self._resp(400)
+        with self.assertRaises(RuntimeError):
+            snapshot.ds_search(sess, "KEY", "x", sleep=lambda s: None)
+        self.assertEqual(sess.post.call_count, 1)  # 不重试
+
+    # --- 面板执行 ---
+
+    def test_run_panel_stores_rows_and_billing_log(self):
+        def fake_search(query):
+            if query == "命中词":
+                return {"results": [{"url": "https://example.com/a/", "rerank_score": 1.8,
+                                     "authority": 3, "title": "t", "date": None}],
+                        "billable": True}
+            return {"results": [], "billable": False}  # 空结果免费
+
+        stats = snapshot.run_ds_panel(self.conn, "2026-10-19", ["命中词", "未命中词"],
+                                      "bare", "example.com", search_fn=fake_search)
+        row = self.conn.execute(
+            "SELECT hit, position, rerank_score, authority, url, results_total"
+            " FROM ds_visibility WHERE keyword='命中词'").fetchone()
+        self.assertEqual(row, (1, 1, 1.8, 3, "https://example.com/a/", 1))
+        miss = self.conn.execute(
+            "SELECT hit, position, results_total FROM ds_visibility WHERE keyword='未命中词'"
+        ).fetchone()
+        self.assertEqual(miss, (0, None, 0))
+        log = self.conn.execute(
+            "SELECT requested, billable, failed FROM ds_run_log"
+            " WHERE run_date='2026-10-19' AND variant='bare'").fetchone()
+        self.assertEqual(log, (2, 1, 0))  # 请求 2 次，只对非空那次付账
+        self.assertEqual(stats["hits"], 1)
+
+    def test_run_panel_402_aborts_whole_run(self):
+        def search_402(query):
+            raise snapshot.DsBillingStop("余额不足")
+
+        with self.assertRaises(snapshot.DsBillingStop):
+            snapshot.run_ds_panel(self.conn, "2026-10-19", ["a", "b"], "bare",
+                                  "example.com", search_fn=search_402)
+
+    def test_run_panel_keyword_error_counted_not_fatal(self):
+        def flaky(query):
+            if query == "bad":
+                raise RuntimeError("HTTP 400")
+            return {"results": [], "billable": False}
+
+        stats = snapshot.run_ds_panel(self.conn, "2026-10-19", ["ok", "bad"], "bare",
+                                      "example.com", search_fn=flaky)
+        self.assertEqual(stats["failed"], 1)
+        log = self.conn.execute("SELECT requested, failed FROM ds_run_log").fetchone()
+        self.assertEqual(log, (2, 1))
+
+    # --- 门控 ---
+
+    def test_due_bare_on_monday(self):
+        self.assertTrue(snapshot.ds_due("2026-10-19", "bare"))   # 周一
+        self.assertFalse(snapshot.ds_due("2026-10-20", "bare"))  # 周二
+
+    def test_due_site_on_month_start(self):
+        self.assertTrue(snapshot.ds_due("2026-11-01", "site"))
+        self.assertFalse(snapshot.ds_due("2026-11-02", "site"))
+
+    # --- 聚合与告警 ---
+
+    def test_panel_report_alerts_brand_drop_and_hitrate_crash(self):
+        # 上一轮：46 词全命中（含品牌词）；本轮：命中率暴跌 + 品牌词掉出
+        rows_prev = [("2026-10-12", f"k{i}", "bare", 1, 3, 1.6, 3, "u", "t", None, 50)
+                     for i in range(46)]
+        rows_cur = [("2026-10-19", snapshot.DS_BRAND_KEYWORD, "bare", 0, None, None, None,
+                     None, None, None, 50)]
+        rows_cur += [("2026-10-19", f"k{i}", "bare", 1 if i < 30 else 0,
+                      3 if i < 30 else None, None, None, None, None, None, 50)
+                     for i in range(45)]
+        self.conn.executemany(
+            "INSERT INTO ds_visibility (run_date, keyword, variant, hit, position,"
+            " rerank_score, authority, url, title, pub_date, results_total)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows_prev + rows_cur)
+        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        alerts = " ".join(rep["alerts"])
+        self.assertIn("品牌词", alerts)
+        self.assertIn("命中率", alerts)  # 30/45 vs 46/46 跌幅 >15pp
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""每日历史快照 — GA4 / GSC 效果 / GSC sitemap 收录计数 / CF 边缘状态码 / /md/ 429 入本地 SQLite（共享版）。
+"""每日历史快照 — GA4 / GSC 效果 / GSC sitemap 计数 / CF 边缘状态码 / /md/ 429 /
+DeepSeek 可见性面板 入本地 SQLite（共享版）。
 
 GSC Coverage 与 GA4 Realtime 无历史可查，本工具每天落一份快照到本地库，
 供跨日对比（coverage.py 管 GSC Coverage 手动导出，本脚本管 API 可查的源）。
@@ -17,9 +18,13 @@ stderr 打 `FAIL <源>: <错误>` 且退出码 1 —— 监控按退出码非零
 """
 import argparse
 import datetime as dt
+import json
 import os
 import sqlite3
+import statistics
 import sys
+import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -108,6 +113,28 @@ CREATE TABLE IF NOT EXISTS sitemap_daily (
   submitted INTEGER NOT NULL,
   indexed INTEGER NOT NULL,
   PRIMARY KEY (date, site, sitemap, type)
+);
+CREATE TABLE IF NOT EXISTS ds_visibility (
+  run_date TEXT NOT NULL,
+  keyword TEXT NOT NULL,
+  variant TEXT NOT NULL,          -- bare=裸查询 | site=site: 索引召回诊断
+  hit INTEGER NOT NULL,           -- 目标域是否出现在结果里 0/1
+  position INTEGER,               -- 最佳命中排位（1 起；未命中 NULL）
+  rerank_score REAL,
+  authority INTEGER,
+  url TEXT,
+  title TEXT,
+  pub_date TEXT,
+  results_total INTEGER NOT NULL,
+  PRIMARY KEY (run_date, keyword, variant)
+);
+CREATE TABLE IF NOT EXISTS ds_run_log (
+  run_date TEXT NOT NULL,
+  variant TEXT NOT NULL,
+  requested INTEGER NOT NULL,     -- 实际发起请求数
+  billable INTEGER NOT NULL,      -- 计费口径=HTTP 200 且 results 非空
+  failed INTEGER NOT NULL,
+  PRIMARY KEY (run_date, variant)
 );
 CREATE TABLE IF NOT EXISTS coverage_summary (
   date TEXT NOT NULL,
@@ -295,6 +322,213 @@ def fetch_cf_md429(conn, date, token, zone):
     store_cf_md429(conn, date, cf.extract_md429_rows(resp))
 
 
+# ---------- DeepSeek 可见性面板 ----------
+# spec：growth/deepseek-visibility-panel.md（2026-10-18 定稿）。计费=$0.75/1000 次成功请求
+# （HTTP 200 且 results 非空才算钱，空结果/失败免费），count=50 拉满不加价。
+
+DS_SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
+DS_ENV_FILE = "~/.config/seo-tools/deepseek.env"
+DS_RAW_DIR = "~/projects/seo/data/ds-visibility"
+DS_BRAND_KEYWORD = "显密文库"
+DS_KEYWORDS = [
+    # 品牌（1）
+    "显密文库",
+    # 经名（15）
+    "金刚经", "心经", "楞严经", "法华经", "华严经", "阿弥陀经", "地藏经", "维摩诘经",
+    "圆觉经", "药师经", "坛经", "百喻经", "杂阿含经", "大般涅槃经", "金光明经",
+    # 概念（12）
+    "空性", "菩提心", "四圣谛", "十二因缘", "六度", "中观", "唯识", "净土", "禅宗",
+    "密宗", "因果", "轮回",
+    # 人物（8）
+    "印光法师", "弘一法师", "虚云老和尚", "太虚大师", "多识仁波切", "谈锡永", "陈兵",
+    "广超法师",
+    # GSC 实证长尾（8）
+    "准提咒感应", "药师佛感应", "掌中解脱", "禅诗三百首", "燃指供佛", "三事求加",
+    "罗云忍辱经", "杂阿含经白话译解",
+    # 站点定位（2）
+    "佛经白话文", "佛经在线阅读",
+]
+
+
+class DsBillingStop(RuntimeError):
+    """402 余额耗尽：整轮停跑（逐词继续只是白烧重试），由 cron 告警链路报 main。"""
+
+
+def ds_api_key(path=DS_ENV_FILE):
+    """从 env 文件读 key（DEEPSEEK_API_KEY=...）。key 不落日志不落仓。"""
+    return load_env_file(path).get("DEEPSEEK_API_KEY")
+
+
+def ds_due(date, variant):
+    """例行门控：bare=每周一；site=每月 1 号。"""
+    d = dt.date.fromisoformat(date)
+    if variant == "bare":
+        return d.weekday() == 0
+    if variant == "site":
+        return d.day == 1
+    raise ValueError(f"未知 variant: {variant!r}")
+
+
+def ds_parse_hit(results, domain):
+    """results[] → (hit, position, 命中条)。host 精确或子域匹配（含 www / zh-tw 路径）。"""
+    for i, r in enumerate(results):
+        host = (urlsplit(r.get("url") or "").hostname or "").lower()
+        if host == domain or host.endswith("." + domain):
+            return 1, i + 1, r
+    return 0, None, None
+
+
+def ds_search(session, key, query, sleep=time.sleep, max_attempts=4):
+    """POST /v1/tools/search。返回 {"results": [...], "billable": bool}。
+
+    计费纪律：billable = 200 且 results 非空；408/429/5xx 指数退避重试；
+    402 → DsBillingStop（停跑）；其他 4xx 不重试直接 RuntimeError。
+    错误消息只带状态码与响应体片段，绝不带 key。
+    """
+    for attempt in range(max_attempts):
+        r = session.post(DS_SEARCH_URL,
+                         headers={"Authorization": f"Bearer {key}"},
+                         json={"query": query, "count": 50, "need_content": False},
+                         timeout=30)
+        if r.status_code == 200:
+            results = r.json().get("results", [])
+            return {"results": results, "billable": bool(results)}
+        if r.status_code == 402:
+            raise DsBillingStop("DeepSeek 余额不足（402），面板停跑")
+        if r.status_code in (408, 429) or r.status_code >= 500:
+            if attempt < max_attempts - 1:
+                sleep(min(2 ** attempt * 2, 30))
+                continue
+            raise RuntimeError(f"HTTP {r.status_code} 重试 {max_attempts} 次仍失败")
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+    raise AssertionError("unreachable")
+
+
+def run_ds_panel(conn, run_date, keywords, variant, domain,
+                 search_fn=None, raw_dir=None):
+    """跑一批关键词并入库。返回 {requested, billable, failed, hits}。
+
+    单词失败记数继续跑；DsBillingStop 先落 run_log 再抛出（停跑但账要留）。
+    """
+    if search_fn is None:
+        key = ds_api_key()
+        if not key:
+            raise RuntimeError(f"缺 DEEPSEEK_API_KEY：{DS_ENV_FILE}")
+        session = direct_cf_session()  # 同 CF 口径：国内服务先试直连（trust_env=False）
+        search_fn = lambda q: ds_search(session, key, q)  # noqa: E731
+
+    stats = {"requested": 0, "billable": 0, "failed": 0, "hits": 0}
+    raw = []
+    try:
+        for kw in keywords:
+            query = kw if variant == "bare" else f"site:{domain} {kw}"
+            stats["requested"] += 1
+            try:
+                out = search_fn(query)
+            except DsBillingStop:
+                raise
+            except Exception as ex:
+                stats["failed"] += 1
+                raw.append({"keyword": kw, "query": query, "error": str(ex)})
+                continue
+            stats["billable"] += 1 if out["billable"] else 0
+            results = out["results"]
+            hit, pos, best = ds_parse_hit(results, domain)
+            stats["hits"] += hit
+            conn.execute(
+                "INSERT OR REPLACE INTO ds_visibility (run_date, keyword, variant, hit,"
+                " position, rerank_score, authority, url, title, pub_date, results_total)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_date, kw, variant, hit, pos,
+                 best.get("rerank_score") if best else None,
+                 best.get("authority") if best else None,
+                 best.get("url") if best else None,
+                 best.get("title") if best else None,
+                 best.get("date") if best else None,
+                 len(results)))
+            raw.append({"keyword": kw, "query": query, "hit": hit, "position": pos,
+                        "billable": out["billable"], "results": results})
+    finally:
+        conn.execute(
+            "INSERT OR REPLACE INTO ds_run_log (run_date, variant, requested, billable, failed)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (run_date, variant, stats["requested"], stats["billable"], stats["failed"]))
+        conn.commit()
+    if raw_dir:
+        d = os.path.expanduser(raw_dir)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"{run_date}-{variant}.json"), "w") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=1)
+    return stats
+
+
+def panel_report(conn, run_date, variant):
+    """一轮的聚合（周报口径）：命中率 / 命中词 median position / 高权威数 / 高 rerank 数 /
+    环比 movers（新命中/掉出/排位变动≥5）/ 告警（品牌词掉出、命中率跌>15pp）。"""
+    cur = {r[0]: r for r in conn.execute(
+        "SELECT keyword, hit, position, rerank_score, authority FROM ds_visibility"
+        " WHERE run_date=? AND variant=?", (run_date, variant))}
+    prev_date = conn.execute(
+        "SELECT MAX(run_date) FROM ds_visibility WHERE run_date<? AND variant=?",
+        (run_date, variant)).fetchone()[0]
+    prev = {}
+    if prev_date:
+        prev = {r[0]: r for r in conn.execute(
+            "SELECT keyword, hit, position, rerank_score, authority FROM ds_visibility"
+            " WHERE run_date=? AND variant=?", (prev_date, variant))}
+
+    hits = [r for r in cur.values() if r[1]]
+    positions = sorted(r[2] for r in hits)
+    rep = {
+        "date": run_date, "variant": variant, "total": len(cur), "hits": len(hits),
+        "hit_rate": len(hits) / len(cur) if cur else 0.0,
+        "median_position": statistics.median(positions) if positions else None,
+        "high_authority": sum(1 for r in hits if (r[4] or 0) >= 3),
+        "high_rerank": sum(1 for r in hits if (r[3] or 0) >= 1.5),
+        "prev_date": prev_date, "movers": {"new": [], "dropped": [], "changed": []},
+        "alerts": [],
+    }
+    for kw, c in cur.items():
+        p = prev.get(kw)
+        if not p:
+            continue
+        if not p[1] and c[1]:
+            rep["movers"]["new"].append(kw)
+        elif p[1] and not c[1]:
+            rep["movers"]["dropped"].append(kw)
+        elif p[1] and c[1] and abs((c[2] or 0) - (p[2] or 0)) >= 5:
+            rep["movers"]["changed"].append((kw, p[2], c[2]))
+    brand = cur.get(DS_BRAND_KEYWORD)
+    if brand and not brand[1]:
+        rep["alerts"].append(f"品牌词「{DS_BRAND_KEYWORD}」掉出 DeepSeek 结果")
+    if prev:
+        prev_rate = sum(1 for r in prev.values() if r[1]) / len(prev)
+        drop = prev_rate - rep["hit_rate"]
+        if drop > 0.15:
+            rep["alerts"].append(
+                f"命中率环比暴跌 {prev_rate:.0%}→{rep['hit_rate']:.0%}（>{15}pp）")
+    return rep
+
+
+def print_panel_report(rep):
+    print(f"\n  DeepSeek 可见性（{rep['date']} {rep['variant']}）："
+          f"命中率 {rep['hits']}/{rep['total']}"
+          + (f"，median position {rep['median_position']}" if rep["median_position"] else "")
+          + f"，高权威命中 {rep['high_authority']}，rerank≥1.5 命中 {rep['high_rerank']}")
+    if rep["prev_date"]:
+        m = rep["movers"]
+        print(f"    环比 {rep['prev_date']}：新命中 {len(m['new'])}，"
+              f"掉出 {len(m['dropped'])}，排位变动≥5 {len(m['changed'])}")
+        for kw in m["new"][:10]:
+            print(f"      + {kw}")
+        for kw in m["dropped"][:10]:
+            print(f"      - {kw}")
+        for kw, old, new in m["changed"][:10]:
+            print(f"      ~ {kw}: {old} → {new}")
+    for a in rep["alerts"]:
+        print(f"  ALERT ds_visibility: {a}", file=sys.stderr)
+
+
 # ---------- 编排 ----------
 
 def run_snapshot(date, db_path, fetchers):
@@ -354,8 +588,43 @@ def build_fetchers(args):
         token = open(cf_key).read().strip()
         fetch_cf_md429(conn, date, token, zone)
 
+    def do_ds(conn, date):
+        mode = args.ds
+        if mode == "off":
+            return
+        domain = gsc.normalize_site(
+            config.resolve("gsc_site", "GSC_SITE", args.site)
+            or config.require("origin", "ORIGIN"))
+        variants = [v for v in ("bare", "site")
+                    if mode in ("all", v) or (mode == "auto" and ds_due(date, v))]
+        extra = _ds_extra_keywords(args.ds_extra_csv) if args.ds_extra_csv else []
+        if not variants and not extra:
+            print("  (ds_visibility: 今日无例行档，跳过——bare=每周一，site=每月1号)")
+            return
+        for v in variants:
+            run_ds_panel(conn, date, DS_KEYWORDS, v, domain, raw_dir=DS_RAW_DIR)
+            print_panel_report(panel_report(conn, date, v))
+        if extra:  # 首发基线用：GSC top60 实证查询词（去重后）按裸查询补跑
+            run_ds_panel(conn, date, extra, "bare", domain, raw_dir=DS_RAW_DIR)
+
     return {"gsc": do_gsc, "gsc_sitemaps": do_gsc_sitemaps,
-            "ga4": do_ga4, "cf": do_cf, "cf_md429": do_cf_md429}
+            "ga4": do_ga4, "cf": do_cf, "cf_md429": do_cf_md429,
+            "ds_visibility": do_ds}
+
+
+def _ds_extra_keywords(csv_path):
+    """GSC  Queries 导出 CSV → 去重 top60 词表（剔除已在 46 词跟踪集里的）。"""
+    import csv
+    with open(os.path.expanduser(csv_path), encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))
+    out = []
+    for r in rows[1:]:  # 跳表头
+        kw = (r[0] if r else "").strip()
+        if kw and kw not in DS_KEYWORDS and kw not in out:
+            out.append(kw)
+        if len(out) >= 60:
+            break
+    return out
 
 
 def main():
@@ -371,6 +640,11 @@ def main():
     run.add_argument("--site", default=None, help="GSC 资源（默认读 sites.json）")
     run.add_argument("--property", default=None, help="GA4 属性 ID（默认读 sites.json）")
     run.add_argument("--zone", default=None, help="CF zone ID（默认读 sites.json）")
+    run.add_argument("--ds", choices=["auto", "off", "bare", "site", "all"], default="auto",
+                     help="DeepSeek 可见性面板：auto=按档（bare 每周一 / site 每月1号），"
+                          "off=关闭，bare/site/all=强制跑对应变体")
+    run.add_argument("--ds-extra-csv", default=None,
+                     help="首发基线用：GSC Queries 导出 CSV，去重 top60 按裸查询补跑")
     args = ap.parse_args()
 
     if args.cmd == "run":
