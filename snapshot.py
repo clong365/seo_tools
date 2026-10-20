@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS sitemap_daily (
 CREATE TABLE IF NOT EXISTS ds_visibility (
   run_date TEXT NOT NULL,
   keyword TEXT NOT NULL,
-  variant TEXT NOT NULL,          -- bare=周检三层 | site=月度索引召回诊断 | bare_ext=基线长尾全量
+  variant TEXT NOT NULL,          -- bare=周检三层 | site_weekly=周检 site: 守卫 | site=月度索引召回诊断 | bare_ext=基线长尾全量
   hit INTEGER NOT NULL,           -- 目标域是否出现在结果里 0/1
   position INTEGER,               -- 最佳命中排位（1 起；未命中 NULL）
   rerank_score REAL,
@@ -411,9 +411,9 @@ def ds_api_key(path=DS_ENV_FILE):
 
 
 def ds_due(date, variant):
-    """例行门控：bare=每周一；site=每月 18 号起最近的周一（与首发基线 10-18 对齐）。"""
+    """例行门控：bare/site_weekly=每周一；site=每月 18 号起最近的周一（与首发基线 10-18 对齐）。"""
     d = dt.date.fromisoformat(date)
-    if variant == "bare":
+    if variant in ("bare", "site_weekly"):
         return d.weekday() == 0
     if variant == "site":
         return d.weekday() == 0 and 18 <= d.day <= 24
@@ -518,7 +518,10 @@ def run_ds_panel(conn, run_date, keywords, variant, domain,
 def panel_report(conn, run_date, variant):
     """一轮的聚合（分层口径）：Tier G 守卫数（position=1 才算守住）/ 品牌词排位 /
     Tier B+Q 命中数与明细。fail_alerts=须走 cron FAIL 链路上报的（守卫词掉 top1、
-    品牌词掉出前 50）；notes=只记档（品牌词升位等）。"""
+    品牌词掉出前 50），**只挂 site: 前缀变体**（site_weekly/site）——G 锁单基线是
+    site: 查询（position 1=索引存在性），bare 裸词天然 0 top1，挂守卫会每周误报；
+    bare 侧品牌掉出降级为 notes 记档（同名实体干扰是已知项）。"""
+    guard = variant in ("site_weekly", "site")
     cur = {r[0]: r for r in conn.execute(
         "SELECT keyword, hit, position, rerank_score, authority, tier FROM ds_visibility"
         " WHERE run_date=? AND variant=?", (run_date, variant))}
@@ -540,9 +543,10 @@ def panel_report(conn, run_date, variant):
         dropped = sorted((kw, r[2]) for kw, r in g_rows.items() if kw not in guarded)
         rep["tier_g"] = {"total": len(g_rows), "guarded": len(guarded),
                          "dropped": dropped}
-        for kw, pos in dropped:
-            rep["fail_alerts"].append(
-                f"守卫词「{kw}」掉出 top1（现 {'未命中' if pos is None else f'position {pos}'}）")
+        if guard:
+            for kw, pos in dropped:
+                rep["fail_alerts"].append(
+                    f"守卫词「{kw}」掉出 top1（现 {'未命中' if pos is None else f'position {pos}'}）")
 
     brand = cur.get(DS_BRAND_KEYWORD)
     if brand:
@@ -550,7 +554,11 @@ def panel_report(conn, run_date, variant):
         rep["brand"] = {"position": brand[2],
                         "prev_position": prev_brand[2] if prev_brand else None}
         if not brand[1]:
-            rep["fail_alerts"].append(f"品牌词「{DS_BRAND_KEYWORD}」掉出 DeepSeek 前 50")
+            if guard:
+                rep["fail_alerts"].append(f"品牌词「{DS_BRAND_KEYWORD}」掉出 DeepSeek 前 50")
+            else:
+                rep["notes"].append(f"品牌词「{DS_BRAND_KEYWORD}」bare 变体掉出前 50"
+                                    "（同名实体干扰为已知项，记档不告警）")
         elif prev_brand and prev_brand[1] and brand[2] < prev_brand[2]:
             rep["notes"].append(
                 f"品牌词升位 {prev_brand[2]} → {brand[2]}")
@@ -655,19 +663,27 @@ def build_fetchers(args):
         domain = gsc.normalize_site(
             config.resolve("gsc_site", "GSC_SITE", args.site)
             or config.require("origin", "ORIGIN"))
-        variants = [v for v in ("bare", "site")
+        variants = [v for v in ("bare", "site_weekly", "site")
                     if mode in ("all", v) or (mode == "auto" and ds_due(date, v))]
         extra = _ds_extra_keywords(args.ds_extra_csv) if args.ds_extra_csv else []
         if not variants and not extra:
-            print("  (ds_visibility: 今日无例行档，跳过——bare=每周一，site=每月18号起最近周一)")
+            print("  (ds_visibility: 今日无例行档，跳过——bare/site_weekly=每周一，"
+                  "site=每月18号起最近周一)")
             return
         alerts = []
+        kw_tiers = (ds_weekly_set(date, load_tier_g())
+                    if ("bare" in variants or "site_weekly" in variants) else None)
         for v in variants:
             if v == "bare":
-                kw_tiers = ds_weekly_set(date, load_tier_g())
-                kws = [kw for kw, _ in kw_tiers]
-                run_ds_panel(conn, date, kws, v, domain, raw_dir=DS_RAW_DIR,
-                             tier_map=dict(kw_tiers))
+                run_ds_panel(conn, date, [kw for kw, _ in kw_tiers], v, domain,
+                             raw_dir=DS_RAW_DIR, tier_map=dict(kw_tiers))
+            elif v == "site_weekly":
+                # 周检第二变体小集：G 当周批 20 + 品牌词，site: 前缀=索引存在性守卫
+                # 口径（与 G 锁单基线一致）；守卫告警只挂这个变体。与 site 月诊
+                # （旧 46 词集）用独立 variant 区分，ds_run_log 对账行不互撞。
+                guard = [(kw, t) for kw, t in kw_tiers if t in ("G", "brand")]
+                run_ds_panel(conn, date, [kw for kw, _ in guard], v, domain,
+                             raw_dir=DS_RAW_DIR, tier_map=dict(guard))
             else:  # site: 月度诊断用原 46 词集（与首发基线 100% 命中率可比）
                 run_ds_panel(conn, date, DS_KEYWORDS, v, domain, raw_dir=DS_RAW_DIR)
             rep = panel_report(conn, date, v)
@@ -714,9 +730,10 @@ def main():
     run.add_argument("--site", default=None, help="GSC 资源（默认读 sites.json）")
     run.add_argument("--property", default=None, help="GA4 属性 ID（默认读 sites.json）")
     run.add_argument("--zone", default=None, help="CF zone ID（默认读 sites.json）")
-    run.add_argument("--ds", choices=["auto", "off", "bare", "site", "all"], default="auto",
-                     help="DeepSeek 可见性面板：auto=按档（bare 每周一 / site 每月1号），"
-                          "off=关闭，bare/site/all=强制跑对应变体")
+    run.add_argument("--ds", choices=["auto", "off", "bare", "site_weekly", "site", "all"],
+                     default="auto",
+                     help="DeepSeek 可见性面板：auto=按档（bare+site_weekly 每周一 / "
+                          "site 每月18号起最近周一），off=关闭，其余=强制跑对应变体")
     run.add_argument("--ds-extra-csv", default=None,
                      help="首发基线用：GSC Queries 导出 CSV，去重 top60 按裸查询补跑")
     args = ap.parse_args()

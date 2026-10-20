@@ -29,14 +29,19 @@ GSC + Bing + GA4 + CF Web Analytics + CrUX + PSI 收录/表现/流量/性能复�
   `~/.config/seo-tools/deepseek.env` 的 `DEEPSEEK_API_KEY`，**不落日志不落仓**；
   **直连实测通**（trust_env=False 同 CF 口径）。门控：`bare` 周检=每周一（**三层 46 词**：
   Tier G 守卫盘 20——60 词锁死清单在 `~/projects/seo/data/ds-visibility/2026-10-18-bare_ext.json`
-  **不入仓**，周次 mod 3 三批轮换，预期 position 1；Tier B 增长探测 15 + Tier Q 问句 10 +
-  品牌词 1，B/Q/品牌清单在 `DS_TIER_B`/`DS_TIER_Q` 常量）；`site:` 月诊=**每月 18 号起最近的
-  周一**，用原 46 词集（`DS_KEYWORDS`，与基线 100% 命中率可比）。`--ds off|bare|site|all`
+  **不入仓**，周次 mod 3 三批轮换；Tier B 增长探测 15 + Tier Q 问句 10 +
+  品牌词 1，B/Q/品牌清单在 `DS_TIER_B`/`DS_TIER_Q` 常量）——**bare 只作 B/Q 增长探测趋势，
+  不产生 FAIL 告警**；**`site_weekly` 周检第二变体=每周一 G 当周批 20+品牌 1，site: 前缀
+  查询**（索引存在性守卫口径：G 锁单基线的 query 全是 site: 前缀，⚠️ 守卫曾误挂 bare——
+  裸词天然 0 top1 会周周误报，2026-10-19 首跑踩过）；`site:` 月诊=**每月 18 号起最近的
+  周一**，用原 46 词集（`DS_KEYWORDS`，与基线 100% 命中率可比）。`--ds off|bare|site_weekly|site|all`
   强制/关闭，`--ds-extra-csv` 首发基线补跑 GSC top60（独立 variant=`bare_ext`，避免覆盖
-  对账行与污染聚合）。计费纪律：count=50 拉满不加价；**空结果/失败免费**，billable=200 且
+  对账行与污染聚合；site_weekly 与 site 月诊同天撞车时对账行也互不覆盖）。计费纪律：
+  count=50 拉满不加价；**空结果/失败免费**，billable=200 且
   非空，每轮落 `ds_run_log` 对账；429/408/5xx 指数退避，**402 余额不足停跑**（FAIL 退出码 1
   走 cron 告警）；原始 JSON 存 `~/projects/seo/data/ds-visibility/`。告警（数据落库后
-  raise 走 FAIL 链路）：**Tier G 任一词掉出 top1**、品牌词掉出前 50；品牌词升位只记档）、
+  raise 走 FAIL 链路，**只挂 site: 变体**）：**Tier G 任一词掉出 top1**、品牌词掉出前 50；
+  bare 侧品牌掉出（同名实体干扰是已知项）与升位只记档）、
   **/md/ 路径 429 按日×host**（表 `cf_md429_daily`，eyeball-only；判读口径属部署细节，见仓外内部文档）。
   **cron 环境代理（2026-10-17 断档修复）**：cron 无交互 shell 的代理变量，Google 源
   会卡在 oauth2 连接超时——启动时读 `~/.config/seo-tools/proxy.env`（KEY=VALUE，

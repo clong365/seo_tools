@@ -364,6 +364,29 @@ class TestDeepSeek(unittest.TestCase):
         self.assertEqual(log, (2, 1, 0))  # 请求 2 次，只对非空那次付账
         self.assertEqual(stats["hits"], 1)
 
+    def test_site_weekly_queries_use_site_prefix_and_carry_tier(self):
+        """守卫变体=site: 前缀查询（与 G 锁单基线的索引存在性口径一致），且 tier 落库。"""
+        queries = []
+
+        def fake_search(query):
+            queries.append(query)
+            return {"results": [{"url": "https://example.com/a/", "rerank_score": 1.8,
+                                 "authority": 3, "title": "t", "date": None}],
+                    "billable": True}
+
+        snapshot.run_ds_panel(self.conn, "2026-10-19", ["G1"], "site_weekly",
+                              "example.com", search_fn=fake_search,
+                              tier_map={"G1": "G"})
+        self.assertEqual(queries, ["site:example.com G1"])
+        row = self.conn.execute(
+            "SELECT hit, position, tier FROM ds_visibility"
+            " WHERE variant='site_weekly'").fetchone()
+        self.assertEqual(row, (1, 1, "G"))
+        log = self.conn.execute(
+            "SELECT requested, billable FROM ds_run_log"
+            " WHERE run_date='2026-10-19' AND variant='site_weekly'").fetchone()
+        self.assertEqual(log, (1, 1))  # 独立对账行，不覆盖 bare/site
+
     def test_run_panel_402_aborts_whole_run(self):
         def search_402(query):
             raise snapshot.DsBillingStop("余额不足")
@@ -396,6 +419,12 @@ class TestDeepSeek(unittest.TestCase):
         self.assertFalse(snapshot.ds_due("2026-10-12", "site"))  # 周一但 day=12
         self.assertFalse(snapshot.ds_due("2026-10-26", "site"))  # 周一但 day=26
         self.assertFalse(snapshot.ds_due("2026-10-21", "site"))  # day=21 但周三
+
+    def test_due_site_weekly_every_monday(self):
+        # 守卫变体与 bare 同档：每周一（与 site 月诊的 18 号起最近周一区分开）
+        self.assertTrue(snapshot.ds_due("2026-10-19", "site_weekly"))
+        self.assertFalse(snapshot.ds_due("2026-10-20", "site_weekly"))
+        self.assertTrue(snapshot.ds_due("2026-10-26", "site_weekly"))  # 非月诊周一也跑
 
     # --- Tier G 清单与轮换 ---
 
@@ -438,27 +467,58 @@ class TestDeepSeek(unittest.TestCase):
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
     def test_tier_g_drop_from_top1_is_fail_alert(self):
+        # 守卫语义只挂 site: 变体（锁单基线=site: 前缀查询，position 1=索引存在性）
         self._insert([
-            ("2026-10-19", "G1", "bare", 1, 1, 1.6, 3, "u", "t", None, 50, "G"),
-            ("2026-10-19", "G2", "bare", 0, None, None, None, None, None, None, 50, "G"),
-            ("2026-10-19", "显密文库", "bare", 1, 3, 1.6, 1, "u", "t", None, 50, "brand"),
-            ("2026-10-19", "B1", "bare", 1, 7, 0.9, 0, "u", "t", None, 50, "B"),
+            ("2026-10-19", "G1", "site_weekly", 1, 1, 1.6, 3, "u", "t", None, 50, "G"),
+            ("2026-10-19", "G2", "site_weekly", 0, None, None, None, None, None, None,
+             50, "G"),
+            ("2026-10-19", "显密文库", "site_weekly", 1, 1, 1.6, 1, "u", "t", None, 50,
+             "brand"),
         ])
-        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        rep = snapshot.panel_report(self.conn, "2026-10-19", "site_weekly")
         self.assertEqual(rep["tier_g"]["guarded"], 1)
         self.assertEqual(rep["tier_g"]["total"], 2)
         self.assertEqual([kw for kw, _ in rep["tier_g"]["dropped"]], ["G2"])
         self.assertTrue(any("G2" in a for a in rep["fail_alerts"]))
-        self.assertEqual(rep["bq"]["hits"], 1)
 
-    def test_brand_out_of_top50_alerts_and_improvement_only_notes(self):
+    def test_brand_out_of_top50_alerts_on_site_weekly(self):
         self._insert([
-            ("2026-10-12", "显密文库", "bare", 1, 5, 1.6, 1, "u", "t", None, 50, "brand"),
-            ("2026-10-19", "显密文库", "bare", 0, None, None, None, None, None, None, 50,
+            ("2026-10-12", "显密文库", "site_weekly", 1, 5, 1.6, 1, "u", "t", None, 50,
              "brand"),
+            ("2026-10-19", "显密文库", "site_weekly", 0, None, None, None, None, None,
+             None, 50, "brand"),
         ])
-        rep = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        rep = snapshot.panel_report(self.conn, "2026-10-19", "site_weekly")
         self.assertTrue(any("品牌词" in a for a in rep["fail_alerts"]))
+
+    def test_bare_never_fail_alerts_replay_20261019(self):
+        """10-19 首跑真实形态回放：bare G 5/20 命中但 0 top1、品牌 bare 未命中
+        （裸词天然 0 top1=实态），site: 变体 46/46 全 top1 索引完好。新口径下
+        bare 不得产生 FAIL 告警（品牌掉出降级记档），site_weekly 全守住不告警。"""
+        rows = []
+        for i in range(20):
+            if i < 5:  # 5/20 命中但都不在 top1
+                rows.append(("2026-10-19", f"G{i}", "bare", 1, 4 + i, 1.0, 1, "u", "t",
+                             None, 50, "G"))
+            else:
+                rows.append(("2026-10-19", f"G{i}", "bare", 0, None, None, None, None,
+                             None, None, 50, "G"))
+        rows.append(("2026-10-19", "显密文库", "bare", 0, None, None, None, None, None,
+                     None, 50, "brand"))
+        rows += [("2026-10-19", f"G{i}", "site_weekly", 1, 1, 1.6, 3, "u", "t", None,
+                  50, "G") for i in range(20)]
+        rows.append(("2026-10-19", "显密文库", "site_weekly", 1, 1, 1.6, 3, "u", "t",
+                     None, 50, "brand"))
+        self._insert(rows)
+
+        bare = snapshot.panel_report(self.conn, "2026-10-19", "bare")
+        self.assertEqual(bare["fail_alerts"], [])  # bare 只作趋势，永不 FAIL
+        self.assertTrue(any("品牌词" in n for n in bare["notes"]))  # 品牌掉出只记档
+
+        sw = snapshot.panel_report(self.conn, "2026-10-19", "site_weekly")
+        self.assertEqual(sw["fail_alerts"], [])
+        self.assertEqual((sw["tier_g"]["guarded"], sw["tier_g"]["total"]), (20, 20))
+        self.assertEqual(sw["brand"]["position"], 1)
 
     def test_brand_position_up_is_note_not_alert(self):
         self._insert([
@@ -506,11 +566,18 @@ class TestDeepSeek(unittest.TestCase):
         calls = []
         with mock.patch.object(snapshot, "run_ds_panel",
                                side_effect=lambda c, d, kws, v, dom, raw_dir=None,
-                               tier_map=None: calls.append((v, list(kws)))):
+                               tier_map=None: calls.append((v, list(kws),
+                                                            dict(tier_map or {})))):
             fetchers["ds_visibility"](self.conn, "2026-10-18")
         variants = [c[0] for c in calls]
-        self.assertEqual(variants, ["bare", "site", "bare_ext"])
-        self.assertEqual(calls[2][1], ["新词甲", "新词乙"])
+        self.assertEqual(variants, ["bare", "site_weekly", "site", "bare_ext"])
+        self.assertEqual(len(calls[0][1]), 46)       # bare 三层 46 词照旧
+        sw_kws, sw_tiers = calls[1][1], calls[1][2]  # site_weekly=G 当周批 20+品牌 1
+        self.assertEqual(len(sw_kws), 21)
+        self.assertEqual(set(sw_tiers.values()), {"G", "brand"})
+        self.assertEqual(sw_tiers[snapshot.DS_BRAND_KEYWORD], "brand")
+        self.assertEqual(calls[2][1], snapshot.DS_KEYWORDS)  # site 月诊仍用原 46 词集
+        self.assertEqual(calls[3][1], ["新词甲", "新词乙"])
 
     # --- 聚合与告警（分层口径） ---
 
