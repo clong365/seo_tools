@@ -1,6 +1,6 @@
-# seo_tools — GSC / Bing / GA4 / CF Web Analytics 复查
+# seo_tools — GSC / Bing / GA4 / CF / CrUX / PSI / Clarity 复查
 
-多站点共用的 SEO 收录 / 表现 / 流量复查 CLI。
+多站点共用的 SEO 收录 / 表现 / 流量 / 体验复查 CLI。
 
 ## 环境（uv）
 
@@ -20,6 +20,7 @@ uv pip install google-auth requests
 | `cf-api-token.txt` | CF Web Analytics | API token（Bearer） |
 | `indexnow.json` | IndexNow | 按 host 配置的推送 key |
 | `crux-api-key.txt` | CrUX | API key（**只能 API key**，SA token 不行） |
+| `clarity-api-token.txt` | Microsoft Clarity | Data Export API Bearer token（每项目绑定；**每日限 10 次调用**） |
 | `sites.json` | 各脚本默认站点 | 见下 |
 
 每个数据源怎么申请、要开哪些 API、scope 给什么，属于部署细节，写在各自项目的内部文档里；本文只讲用法。要点：
@@ -48,7 +49,7 @@ uv pip install google-auth requests
 解析顺序：**命令行 flag → 环境变量 → `sites.json` → 报错并提示怎么配**。
 
 对应环境变量：`GSC_SITE` / `CF_ACCOUNT` / `CF_SITE` / `CF_ZONE` / `GA_PROPERTY` /
-`CF_AE_DATASET` / `CRUX_ORIGIN` / `PSI_URL`。
+`CF_AE_DATASET` / `CRUX_ORIGIN` / `PSI_URL` / `CLARITY_API_TOKEN`。
 
 ## 用法
 
@@ -66,6 +67,9 @@ uv pip install google-auth requests
 .venv/bin/python cf.py --ae --sql-file q.sql # 任意 AE SQL
 .venv/bin/python crux.py                     # CrUX 真实用户 Core Web Vitals
 .venv/bin/python psi.py                      # PSI：实验室 Lighthouse + 现场 CrUX 双口径
+.venv/bin/python clarity.py                  # Microsoft Clarity 行为与摩擦复查（⚠️ 每项目限 10 次/天）
+.venv/bin/python clarity.py --days 3 --dim Device --save clarity.json  # 保存原始 JSON
+.venv/bin/python clarity.py --from-file clarity.json                   # 本地离线解析（0 次配额）
 .venv/bin/python indexnow.py --file urls.txt # IndexNow 增量推送（先 --dry-run 预演）
 ```
 
@@ -84,6 +88,14 @@ uv pip install google-auth requests
 大陆访问 GSC / GA4 需 `https_proxy` 代理；Bing、CF 直连即可。
 
 ⚠️ `gsc.py` **默认会跑最多 50 条 URL Inspection**（每条 sleep 1s + 接口本身慢）→ 单次约 3–5 分钟。只做趋势 / 收录复查时加 `--no-inspect`。
+
+### ⚠️ Microsoft Clarity（`clarity.py`）调用配额与使用注意
+
+- **API 调用限制为每天每个项目 10 次**（官方硬限，超限返回 HTTP 429）。本脚本每次运行严格只发 **1 次** HTTP 请求，且默认不纳入 `snapshot.py` 每日定时快照，避免静默消耗配额。
+- 时间窗口仅支持 `--days 1 | 2 | 3`（最近 24 / 48 / 72 小时），单次最多返回 1,000 行且不支持分页。
+- 推荐加 `--save <file.json>` 保存原始响应，后续用 `--from-file <file.json>` 本地反复查看或接 `jq`（消耗 **0 次**配额）；排查前可用 `--dry-run` 预演参数。
+- 单次请求最多支持 3 个维度交叉（`--dim` / `--dim2` / `--dim3`，可选 `Browser` / `Device` / `Country` / `OS` / `Source` / `Medium` / `Campaign` / `Channel` / `URL`，或 `--dim none` 看全项目汇总）。在大体量站点上 `URL` 等高基数维度耗时较长且各指标会独立截断到 1,000 行，日常建议优先用 `Device`、`Browser`、`OS`、`Country`、`Channel`。
+- 字段判读：`Traffic.totalSessionCount` 为已剔除机器人的**真人会话数**，`totalBotSessionCount` 为独立计数的机器人会话数（两者相加才是总会话，不可相减）；`pagesPerSessionPercentage` 实际为「页/会话」均值而非百分比，脚本已自动按实测口径格式化。
 
 ### ⚠️ `--cannibalization` 是贵查询，默认关闭
 

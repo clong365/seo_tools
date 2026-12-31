@@ -91,11 +91,12 @@ class TestNoSecretsInSource(unittest.TestCase):
 
     def test_no_default_id_constants_in_scripts(self):
         """脚本不得再有写死的 DEFAULT_ACCOUNT / DEFAULT_SITE / DEFAULT_ZONE / DEFAULT_PROPERTY。"""
-        for mod in ("cf.py", "ga.py", "crux.py", "psi.py"):
+        for mod in ("cf.py", "ga.py", "crux.py", "psi.py", "clarity.py"):
             with open(mod, encoding="utf-8") as fh:
                 text = fh.read()
             for bad in ("DEFAULT_ACCOUNT", "DEFAULT_SITE", "DEFAULT_ZONE",
-                        "DEFAULT_PROPERTY", "DEFAULT_ORIGIN", "DEFAULT_URL"):
+                        "DEFAULT_PROPERTY", "DEFAULT_ORIGIN", "DEFAULT_URL",
+                        "DEFAULT_PROJECT"):
                 self.assertNotIn(bad, text, f"{mod} 仍含 {bad}")
 
 

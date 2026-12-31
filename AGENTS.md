@@ -1,6 +1,6 @@
 # seo_tools — 项目说明（给未来的 agent）
 
-GSC + Bing + GA4 + CF Web Analytics + CrUX + PSI 收录/表现/流量/性能复查的共享 CLI，多站点共用。
+GSC + Bing + GA4 + CF Web Analytics + CrUX + PSI + Microsoft Clarity 收录/表现/流量/性能/体验复查的共享 CLI，多站点共用。
 
 > 站点拓扑、真实属性 ID、凭证申请步骤属于部署细节，放在本仓库外的内部文档里，本文只留通用结论。
 
@@ -64,6 +64,7 @@ GSC + Bing + GA4 + CF Web Analytics + CrUX + PSI 收录/表现/流量/性能复�
   的 `ae_dataset` 代入，dataset 名不进源码。（GraphQL RUM，`viewer.accounts` 下，过滤用 accountTag+siteTag）；`--edge` = zone 级 `httpRequestsAdaptiveGroups` 按日×状态码（旧 URL 301 趋势观测，2026-10-02 加）——**默认只统计 `requestSource: "eyeball"`（真实客户端，含爬虫）**，`--all-sources` 才含全部来源（含 `edgeWorkerCacheAPI` 遥测行）。⚠️ **zone 内隧道类 hostname 的 5xx 要按 `clientRequestHTTPHost` 排除再判读**（2026-10-12 立）：cloudflared 隧道入口 hostname（隧道→本地服务）在隧道离线/本地服务未起时返回 530/502，属预期形态，且是扫描器探针磁铁（实测可占 zone 5xx 的 97%）——不排除会把站点 5xx 判读淹没
 - CrUX：`.venv/bin/python crux.py [--url 单页] [--form-factor PHONE|DESKTOP]`（真实用户 Core Web Vitals；默认 origin 读 `sites.json`；key 在 `~/.config/seo-tools/crux-api-key.txt`，GCP 项目里 API 限制=仅 Chrome UX Report API）
 - PSI：`.venv/bin/python psi.py [--url …] [--strategy mobile|desktop] [--only field|lab]`（默认 key=`~/.config/seo-tools/google-sa.json` —— **与 GSC/GA4 同一把 SA**，无需另存）（**鉴权：Service Account JSON 即可，scope 必须是 `openid`**——实测 2026-10-02：`cloud-platform`/`cloud-platform.read-only`/`userinfo.email` 均 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`，只有 `openid` 通过；同一把 `google-sa.json` 可直接用，**无需另建 API key**。PageSpeed Insights：**实验室数据由 Google 侧跑 Lighthouse** + **CrUX 现场数据**，因此不受我们本机代理/异地出口干扰；也可用独立 API key，GCP 项目里启用 PageSpeed Insights API 后创建即可，免费）
+- Microsoft Clarity：`.venv/bin/python clarity.py [--days 1|2|3] [--dim Device|Browser|OS|Country|Channel|Source|Medium|Campaign|URL|none] [--dim2 …] [--dim3 …] [--save out.json] [--from-file out.json] [--json] [--dry-run]`（Bearer token 放 `~/.config/seo-tools/clarity-api-token.txt` 或 `CLARITY_API_TOKEN`；token 本身绑定单个 Clarity 项目，无需另配项目 ID）。**⚠️ API 调用限制为每天每个项目 10 次**，窗口仅限 1/2/3 天，单次上限 1,000 行且无分页；本脚本每次运行严格只发 1 次请求，且不默认并入 `snapshot.py` 定时任务。实测口径坑：①查询参数 `dimension1=URL` 在返回行里的键名是 `Url`（非全大写），且高基数大站耗时可超 60 秒并按指标各自截断 1,000 行；②`Traffic.totalSessionCount` 是已剥离机器人的真人会话数，`totalBotSessionCount` 是独立计数的机器人会话数（不可相减）；③`pagesPerSessionPercentage` 实际值是「页/会话」均值而非百分比。
 
 ## 站点级监控对账
 
@@ -115,7 +116,7 @@ Google Search Analytics 的**负载**（load quota）不是按次数算，是按
 
 - 依赖仅 google-auth + requests，uv 管理（`uv venv && uv pip install google-auth requests`）。
 - 快照/对比的 SQLite 库放 `~/projects/seo/data/snapshots.db`（**仓外**，无需 .gitignore；内含真实站点数据，同样绝不进 git）。snapshot.py 与 coverage.py 共用一个库、一份 schema（定义在 snapshot.py，coverage.py 复用其 open_db）。
-- key 放 `~/.config/seo-tools/`（google-sa.json / bing-api-key.txt / cf-api-token.txt / indexnow.json / crux-api-key.txt / sites.json），**绝不进 git**。
+- key 放 `~/.config/seo-tools/`（google-sa.json / bing-api-key.txt / cf-api-token.txt / indexnow.json / crux-api-key.txt / clarity-api-token.txt / sites.json），**绝不进 git**。
 - **真实标识符（属性 ID、CF tag、域名）不进源码**，走 `sites.json` / 环境变量。
 - 大陆访问 GSC / GA4 必须走 `https_proxy` 代理（requests 自动读环境变量）；Bing `ssl.bing.com` 直连。
 - GA4 scope 用 `analytics.readonly`；属性用 property ID（数字），不是域名。
